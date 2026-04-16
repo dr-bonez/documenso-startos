@@ -13,6 +13,8 @@ export const initializeService = sdk.setupOnInit(async (effects, kind) => {
       encryptionKey: genSecret(40),
       encryptionSecondaryKey: genSecret(40),
       signingPassphrase: genSecret(32),
+      disableSignup: true,
+      smtp: { selection: 'disabled', value: {} },
     })
   } else {
     await storeJson.merge(effects, {})

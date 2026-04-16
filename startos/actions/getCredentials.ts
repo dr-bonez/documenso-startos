@@ -1,50 +1,58 @@
 import { sdk } from '../sdk'
 import { storeJson } from '../fileModels/store.json'
+import { i18n } from '../i18n'
 
 export const getCredentials = sdk.Action.withoutInput(
+  // id
   'get-credentials',
 
+  // metadata
   async ({ effects }) => ({
-    name: 'Get Generated Secrets',
-    description:
-      'View the auto-generated secrets used by Documenso (database, encryption, signing certificate passphrase).',
+    name: i18n('Get Generated Secrets'),
+    description: i18n(
+      'View the auto-generated secrets used by Documenso (database password, encryption keys, signing certificate passphrase).',
+    ),
     warning: null,
     allowedStatuses: 'any',
     group: null,
     visibility: 'enabled',
   }),
 
+  // the execution function
   async ({ effects }) => {
     const store = await storeJson.read().const(effects)
-    if (!store) throw new Error('Store does not exist')
+    if (!store) {
+      throw new Error(i18n('Missing required secrets in store.json - reinstall the service to regenerate.'))
+    }
 
-    const field = (name: string, value: string, masked = true) => ({
+    const field = (name: string, value: string) => ({
       type: 'single' as const,
       name,
       description: null,
       value,
-      masked,
+      masked: true,
       copyable: true,
       qr: false,
     })
 
     return {
       version: '1' as const,
-      title: 'Documenso Secrets',
-      message:
-        'These values are generated on install. They are injected into Documenso at runtime — you do not need to enter them anywhere.',
+      title: i18n('Documenso Secrets'),
+      message: i18n(
+        'These values are generated on install and injected into Documenso at runtime - you do not need to enter them anywhere.',
+      ),
       result: {
         type: 'group' as const,
         value: [
-          field('PostgreSQL password', store.postgresPassword || ''),
-          field('NextAuth secret', store.nextauthSecret || ''),
-          field('Encryption key', store.encryptionKey || ''),
+          field(i18n('PostgreSQL password'), store.postgresPassword || ''),
+          field(i18n('NextAuth secret'), store.nextauthSecret || ''),
+          field(i18n('Encryption key'), store.encryptionKey || ''),
           field(
-            'Encryption secondary key',
+            i18n('Encryption secondary key'),
             store.encryptionSecondaryKey || '',
           ),
           field(
-            'Signing certificate passphrase',
+            i18n('Signing certificate passphrase'),
             store.signingPassphrase || '',
           ),
         ],

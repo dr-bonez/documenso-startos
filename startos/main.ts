@@ -1,3 +1,4 @@
+import { T } from '@start9labs/start-sdk'
 import { storeJson } from './fileModels/store.json'
 import { i18n } from './i18n'
 import { sdk } from './sdk'
@@ -9,6 +10,30 @@ import {
   postgresUser,
   uiPort,
 } from './utils'
+
+// Split an RFC 5322 `Name <addr@host>` string into name + address parts, so
+// Documenso's separate NEXT_PRIVATE_SMTP_FROM_NAME / _FROM_ADDRESS vars can be
+// populated from the SDK's single `from` field.
+function splitFrom(from: string): { name: string; address: string } {
+  const m = from.match(/^\s*(.*?)\s*<(.+?)>\s*$/)
+  if (m) return { name: m[1] || 'Documenso', address: m[2] }
+  return { name: 'Documenso', address: from.trim() }
+}
+
+function smtpEnv(smtp: T.SmtpValue): Record<string, string> {
+  const { name, address } = splitFrom(smtp.from)
+  const env: Record<string, string> = {
+    NEXT_PRIVATE_SMTP_TRANSPORT: 'smtp-auth',
+    NEXT_PRIVATE_SMTP_HOST: smtp.host,
+    NEXT_PRIVATE_SMTP_PORT: String(smtp.port),
+    NEXT_PRIVATE_SMTP_USERNAME: smtp.username,
+    NEXT_PRIVATE_SMTP_FROM_NAME: name,
+    NEXT_PRIVATE_SMTP_FROM_ADDRESS: address,
+    NEXT_PRIVATE_SMTP_SECURE: smtp.security === 'tls' ? 'true' : 'false',
+  }
+  if (smtp.password) env.NEXT_PRIVATE_SMTP_PASSWORD = smtp.password
+  return env
+}
 
 export const main = sdk.setupMain(async ({ effects }) => {
   console.info(i18n('Starting Documenso!'))
@@ -22,8 +47,34 @@ export const main = sdk.setupMain(async ({ effects }) => {
     !store.signingPassphrase
   ) {
     throw new Error(
-      'Missing required secrets in store.json — reinstall the service to regenerate.',
+      i18n(
+        'Missing required secrets in store.json - reinstall the service to regenerate.',
+      ),
     )
+  }
+
+  // The "Set Primary URL" critical task blocks startup until webappUrl is
+  // set. If it's still missing, fail loudly rather than serving Documenso on
+  // localhost where browsers cannot reach it.
+  if (!store.webappUrl) {
+    throw new Error(
+      i18n(
+        'Primary URL is not set. Resolve the "Set Primary URL" task before starting the service.',
+      ),
+    )
+  }
+
+  // Resolve SMTP credentials via the canonical SDK pattern: system SMTP
+  // reads from the OS-wide config (with an optional per-service `from`
+  // override); custom uses the smtpInputSpec union verbatim. `.const()`
+  // ensures the service restarts if the OS SMTP config changes.
+  let smtpCredentials: T.SmtpValue | null = null
+  if (store.smtp.selection === 'system') {
+    smtpCredentials = await sdk.getSystemSmtp(effects).const()
+    const customFrom = store.smtp.value.customFrom
+    if (smtpCredentials && customFrom) smtpCredentials.from = customFrom
+  } else if (store.smtp.selection === 'custom') {
+    smtpCredentials = store.smtp.value as unknown as T.SmtpValue
   }
 
   const postgresSub = await sdk.SubContainer.of(
@@ -50,32 +101,47 @@ export const main = sdk.setupMain(async ({ effects }) => {
     'documenso-sub',
   )
 
-  // Generate a self-signed signing certificate on first launch.
-  // Documenso needs a .p12 file to sign PDFs.
+  // Generate a self-signed PDF signing certificate on first launch. The
+  // passphrase is passed via env (`-passout env:PASS`) rather than inlined
+  // into the shell command, so special characters cannot break the command.
   const certCheck = await appSub.exec([
-    'sh',
-    '-c',
-    `test -s ${certPath} && echo present || echo missing`,
+    'test',
+    '-s',
+    certPath,
   ])
-  if (certCheck.stdout.toString().trim() !== 'present') {
-    console.info('Generating self-signed Documenso signing certificate...')
-    await appSub.exec([
-      'sh',
-      '-c',
+  if (certCheck.exitCode !== 0) {
+    const gen = await appSub.exec(
       [
-        `openssl req -new -x509 -newkey rsa:2048 -sha256`,
-        `  -keyout /tmp/documenso.key -out /tmp/documenso.crt`,
-        `  -days 3650 -nodes -subj "/CN=Documenso"`,
-        `&& openssl pkcs12 -export -inkey /tmp/documenso.key -in /tmp/documenso.crt`,
-        `  -out ${certPath} -passout pass:${store.signingPassphrase}`,
-        `&& rm -f /tmp/documenso.key /tmp/documenso.crt`,
-      ].join(' '),
-    ])
+        'sh',
+        '-c',
+        [
+          `chmod 755 ${certMountpoint}`,
+          '&& openssl req -new -x509 -newkey rsa:2048 -sha256',
+          '-keyout /tmp/documenso.key -out /tmp/documenso.crt',
+          '-days 3650 -nodes -subj "/CN=Documenso"',
+          `&& openssl pkcs12 -export -inkey /tmp/documenso.key -in /tmp/documenso.crt -out ${certPath} -passout env:PASS`,
+          // World-readable: the .p12 is already passphrase-encrypted, and
+          // idmapped volume mounts can make uid-based ownership unreliable
+          // across the root-user cert-gen exec vs the nodejs daemon.
+          `&& chmod 644 ${certPath}`,
+          '&& rm -f /tmp/documenso.key /tmp/documenso.crt',
+        ].join(' '),
+      ],
+      { env: { PASS: store.signingPassphrase }, user: 'root' },
+    )
+    if (gen.exitCode !== 0) {
+      throw new Error(
+        `${i18n('Failed to generate signing certificate')}: ${gen.stderr.toString().trim()}`,
+      )
+    }
+    console.info(i18n('Generated new Documenso signing certificate'))
   }
 
-  const databaseUrl = `postgresql://${postgresUser}:${store.postgresPassword}@127.0.0.1:${postgresPort}/${postgresDb}`
+  // Prisma parses the connection URL, so the password must be URL-encoded
+  // in case it ever contains characters with special meaning (`@`, `/`, `#`).
+  const databaseUrl = `postgresql://${postgresUser}:${encodeURIComponent(store.postgresPassword)}@127.0.0.1:${postgresPort}/${postgresDb}`
 
-  const webappUrl = store.webappUrl || `http://localhost:${uiPort}`
+  const internalUrl = `http://localhost:${uiPort}`
 
   return sdk.Daemons.of(effects)
     .addDaemon('postgres', {
@@ -124,28 +190,21 @@ export const main = sdk.setupMain(async ({ effects }) => {
           NEXTAUTH_SECRET: store.nextauthSecret,
           NEXT_PRIVATE_ENCRYPTION_KEY: store.encryptionKey,
           NEXT_PRIVATE_ENCRYPTION_SECONDARY_KEY: store.encryptionSecondaryKey,
-          NEXT_PUBLIC_WEBAPP_URL: webappUrl,
+          NEXT_PUBLIC_WEBAPP_URL: store.webappUrl,
+          NEXT_PRIVATE_INTERNAL_WEBAPP_URL: internalUrl,
+          // Default to disabled - only an explicit `false` enables public signup.
+          ...(store.disableSignup !== false
+            ? { NEXT_PUBLIC_DISABLE_SIGNUP: 'true' }
+            : {}),
+          ...(store.allowedSignupDomains
+            ? {
+                NEXT_PRIVATE_ALLOWED_SIGNUP_DOMAINS: store.allowedSignupDomains,
+              }
+            : {}),
           NEXT_PRIVATE_SIGNING_PASSPHRASE: store.signingPassphrase,
           NEXT_PRIVATE_SIGNING_LOCAL_FILE_PATH: certPath,
-          NEXT_PRIVATE_SMTP_FROM_NAME: store.smtpFromName || 'Documenso',
-          NEXT_PRIVATE_SMTP_FROM_ADDRESS:
-            store.smtpFromAddress || 'noreply@localhost',
-          ...(store.smtpHost ? { NEXT_PRIVATE_SMTP_HOST: store.smtpHost } : {}),
-          ...(store.smtpPort !== undefined
-            ? { NEXT_PRIVATE_SMTP_PORT: String(store.smtpPort) }
-            : {}),
-          ...(store.smtpUser
-            ? { NEXT_PRIVATE_SMTP_USERNAME: store.smtpUser }
-            : {}),
-          ...(store.smtpPassword
-            ? { NEXT_PRIVATE_SMTP_PASSWORD: store.smtpPassword }
-            : {}),
-          ...(store.smtpSecure !== undefined
-            ? { NEXT_PRIVATE_SMTP_SECURE: store.smtpSecure ? 'true' : 'false' }
-            : {}),
+          ...(smtpCredentials ? smtpEnv(smtpCredentials) : {}),
           NEXT_TELEMETRY_DISABLED: '1',
-          PORT: String(uiPort),
-          HOSTNAME: '0.0.0.0',
         },
       },
       ready: {

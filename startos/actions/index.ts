@@ -1,9 +1,15 @@
 import { sdk } from '../sdk'
 import { getCredentials } from './getCredentials'
-import { setWebappUrl } from './setWebappUrl'
+import { setPrimaryUrl } from './setPrimaryUrl'
 import { setSmtp } from './setSmtp'
+import { setSignupPolicy } from './setSignupPolicy'
+import { promoteAdmin } from './promoteAdmin'
+import { resetUser } from './resetUser'
 
 export const actions = sdk.Actions.of()
-  .addAction(getCredentials)
-  .addAction(setWebappUrl)
+  .addAction(resetUser)
+  .addAction(promoteAdmin)
+  .addAction(setPrimaryUrl)
+  .addAction(setSignupPolicy)
   .addAction(setSmtp)
+  .addAction(getCredentials)
